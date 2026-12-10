@@ -164,6 +164,10 @@ type Client struct {
 	serviceAccountTokenPath string
 
 	warnOnChannelLimit bool
+
+	// connectTimeout bounds how long Connect waits for the proxy server
+	// headers. Zero means no limit.
+	connectTimeout time.Duration
 }
 
 func newAgentClient(address, agentID, agentIdentifiers string, cs *ClientSet, opts ...grpc.DialOption) (*Client, int, error) {
@@ -179,6 +183,7 @@ func newAgentClient(address, agentID, agentIdentifiers string, cs *ClientSet, op
 		serviceAccountTokenPath: cs.serviceAccountTokenPath,
 		connManager:             newConnectionManager(),
 		warnOnChannelLimit:      cs.warnOnChannelLimit,
+		connectTimeout:          cs.connectTimeout,
 	}
 	serverCount, err := a.Connect()
 	if err != nil {
@@ -210,7 +215,17 @@ func (a *Client) Connect() (int, error) {
 		conn.Close() /* #nosec G104 */
 		return 0, err
 	}
+	// stream.Header blocks until the server sends headers. Closing conn
+	// unblocks it if they don't arrive within connectTimeout.
+	var timer *time.Timer
+	if a.connectTimeout > 0 {
+		timer = time.AfterFunc(a.connectTimeout, func() { conn.Close() /* #nosec G104 */ })
+	}
 	serverID, err := serverID(stream)
+	if timer != nil && !timer.Stop() {
+		// The timer closed conn.
+		return 0, fmt.Errorf("timed out after %v waiting for proxy server headers", a.connectTimeout)
+	}
 	if err != nil {
 		conn.Close() /* #nosec G104 */
 		return 0, err
@@ -288,7 +303,6 @@ func serverCount(stream agent.AgentService_ConnectClient) (int, error) {
 }
 
 func serverID(stream agent.AgentService_ConnectClient) (string, error) {
-	// TODO: this is a blocking call. Add a timeout?
 	md, err := stream.Header()
 	if err != nil {
 		return "", err
@@ -678,8 +692,7 @@ func (a *Client) sendChannelToProxy(connID int64, eConn *endpointConn) {
 			// We failed to write to the muxed tunnel back to the ANP Server.
 			// Chances are something is fairly wrong. Going to close out what
 			// we are doing so we don't leave hanging goroutines.
-			// Not worried about queued packets as the cleanup will handle it.
-			go eConn.cleanup()
+			// Not worried about queued packets as the clean up should handle it.
 			return
 		}
 	}

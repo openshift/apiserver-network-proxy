@@ -41,12 +41,14 @@ func TestDefaultServerOptions(t *testing.T) {
 	assertDefaultValue(t, "AdminServerPort", defaultAgentOptions.AdminServerPort, 8094)
 	assertDefaultValue(t, "EnableProfiling", defaultAgentOptions.EnableProfiling, false)
 	assertDefaultValue(t, "EnableContentionProfiling", defaultAgentOptions.EnableContentionProfiling, false)
+	assertDefaultValue(t, "EnableTLSCertificateReload", defaultAgentOptions.EnableTLSCertificateReload, false)
 	assertDefaultValue(t, "AgentIdentifiers", defaultAgentOptions.AgentIdentifiers, "")
 	assertDefaultValue(t, "SyncInterval", defaultAgentOptions.SyncInterval, 1*time.Second)
 	assertDefaultValue(t, "ProbeInterval", defaultAgentOptions.ProbeInterval, 1*time.Second)
 	assertDefaultValue(t, "SyncIntervalCap", defaultAgentOptions.SyncIntervalCap, 10*time.Second)
 	assertDefaultValue(t, "KeepaliveTime", defaultAgentOptions.KeepaliveTime, 1*time.Hour)
 	assertDefaultValue(t, "KeepaliveTimeout", defaultAgentOptions.KeepaliveTimeout, 20*time.Second)
+	assertDefaultValue(t, "ConnectTimeout", defaultAgentOptions.ConnectTimeout, time.Duration(0))
 	assertDefaultValue(t, "ServiceAccountTokenPath", defaultAgentOptions.ServiceAccountTokenPath, "")
 	assertDefaultValue(t, "WarnOnChannelLimit", defaultAgentOptions.WarnOnChannelLimit, false)
 	assertDefaultValue(t, "SyncForever", defaultAgentOptions.SyncForever, false)
@@ -171,6 +173,14 @@ func TestValidate(t *testing.T) {
 		},
 		"KeepaliveTimeoutValid": {
 			fieldMap: map[string]any{"keepalive-timeout": "5s"},
+			expected: "",
+		},
+		"ConnectTimeoutNegative": {
+			fieldMap: map[string]any{"connect-timeout": "-1s"},
+			expected: "connect-timeout must be >= 0, got -1s",
+		},
+		"ConnectTimeoutValid": {
+			fieldMap: map[string]any{"connect-timeout": "30s"},
 			expected: "",
 		},
 		"LeaseLabelValid": {

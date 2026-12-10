@@ -45,6 +45,7 @@ import (
 	"sigs.k8s.io/apiserver-network-proxy/konnectivity-client/proto/client"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server/leases"
+	"sigs.k8s.io/apiserver-network-proxy/pkg/server/metrics"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server/proxystrategies"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/util"
 	"sigs.k8s.io/apiserver-network-proxy/proto/agent"
@@ -57,7 +58,6 @@ const (
 	LeaseDuration        = 30 * time.Second
 	LeaseRenewalInterval = 15 * time.Second
 	LeaseGCInterval      = 15 * time.Second
-	leaseCleanupTimeout  = 5 * time.Second
 )
 
 func NewProxyCommand(p *Proxy, o *options.ProxyRunOptions) *cobra.Command {
@@ -96,16 +96,6 @@ type Proxy struct {
 }
 
 type StopFunc func(context.Context) error
-
-func stopLeaseController(ctx context.Context, controller *leases.Controller) {
-	if controller == nil {
-		return
-	}
-
-	cleanupCtx, cancel := context.WithTimeout(ctx, leaseCleanupTimeout)
-	defer cancel()
-	controller.Stop(cleanupCtx)
-}
 
 func (p *Proxy) Run(o *options.ProxyRunOptions, stopCh <-chan struct{}) error {
 	o.Print()
@@ -159,7 +149,7 @@ func (p *Proxy) Run(o *options.ProxyRunOptions, stopCh <-chan struct{}) error {
 	}
 
 	klog.V(1).Infoln("Starting agent server for tunnel connections.")
-	err = p.runAgentServer(o, p.server)
+	err = p.runAgentServer(ctx, o, p.server)
 	if err != nil {
 		return fmt.Errorf("failed to run the agent server: %v", err)
 	}
@@ -203,14 +193,13 @@ func (p *Proxy) Run(o *options.ProxyRunOptions, stopCh <-chan struct{}) error {
 	// If graceful shutdown timeout is 0, use the old behavior (immediate shutdown)
 	if o.GracefulShutdownTimeout == 0 {
 		if p.healthServer != nil {
-			if err := p.healthServer.Close(); err != nil {
-				klog.ErrorS(err, "failed to close health server")
-			}
+			p.healthServer.Close()
 		}
 		if p.adminServer != nil {
-			if err := p.adminServer.Close(); err != nil {
-				klog.ErrorS(err, "failed to close admin server")
-			}
+			p.adminServer.Close()
+		}
+		if leaseController != nil {
+			leaseController.Stop()
 		}
 		if p.agentServer != nil {
 			p.agentServer.Stop()
@@ -220,7 +209,6 @@ func (p *Proxy) Run(o *options.ProxyRunOptions, stopCh <-chan struct{}) error {
 				klog.ErrorS(err, "failed to stop frontend server")
 			}
 		}
-		stopLeaseController(ctx, leaseController)
 		return nil
 	}
 
@@ -300,14 +288,10 @@ func (p *Proxy) Run(o *options.ProxyRunOptions, stopCh <-chan struct{}) error {
 			p.agentServer.Stop()
 		}
 		if p.adminServer != nil {
-			if err := p.adminServer.Close(); err != nil {
-				klog.ErrorS(err, "failed to close admin server")
-			}
+			p.adminServer.Close()
 		}
 		if p.healthServer != nil {
-			if err := p.healthServer.Close(); err != nil {
-				klog.ErrorS(err, "failed to close health server")
-			}
+			p.healthServer.Close()
 		}
 		// frontend server's force-stop is handled by its StopFunc
 	}
@@ -315,7 +299,7 @@ func (p *Proxy) Run(o *options.ProxyRunOptions, stopCh <-chan struct{}) error {
 	// Stop lease controller after servers have shut down
 	if leaseController != nil {
 		klog.V(1).Infoln("Stopping lease controller.")
-		stopLeaseController(ctx, leaseController)
+		leaseController.Stop()
 	}
 
 	return nil
@@ -454,12 +438,37 @@ func (p *Proxy) getTLSConfig(caFile, certFile, keyFile string, cipherSuites []st
 	return tlsConfig, nil
 }
 
+// getReloadingTLSConfig returns a TLS config that reloads its files when they
+// change. Handshakes use the config from GetConfigForClient. credentials.NewTLS
+// adds h2 to that config, but http.Server.ServeTLS adds http/1.1 only to the
+// config it is given, so an HTTP listener passes http/1.1 in nextProtos.
+func (p *Proxy) getReloadingTLSConfig(ctx context.Context, o *options.ProxyRunOptions, caFile, certFile, keyFile string, purpose metrics.TLSPurpose, nextProtos []string) (*tls.Config, error) {
+	minVersion, err := util.GetTLSVersion(o.TLSMinVersion)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse TLS min version: %w", err)
+	}
+	hooks := util.TLSReloadHooks{
+		OnSuccess: func() { metrics.Metrics.ObserveTLSReloadSuccess(purpose) },
+		OnFailure: func() { metrics.Metrics.ObserveTLSReloadFailure(purpose) },
+	}
+	return util.GetReloadingServerTLSConfig(ctx, caFile, certFile, keyFile, nextProtos, tlsCipherSuites(o.CipherSuites), minVersion, hooks)
+}
+
 func (p *Proxy) runMTLSFrontendServer(ctx context.Context, o *options.ProxyRunOptions, s *server.ProxyServer) (StopFunc, error) {
 	var stop StopFunc
 
 	var tlsConfig *tls.Config
 	var err error
-	if tlsConfig, err = p.getTLSConfig(o.ServerCaCert, o.ServerCert, o.ServerKey, o.CipherSuites, o.TLSMinVersion); err != nil {
+	if o.EnableTLSCertificateReload {
+		var nextProtos []string
+		if o.Mode != server.ModeGRPC {
+			nextProtos = []string{"http/1.1"}
+		}
+		tlsConfig, err = p.getReloadingTLSConfig(ctx, o, o.ServerCaCert, o.ServerCert, o.ServerKey, metrics.TLSPurposeFrontend, nextProtos)
+	} else {
+		tlsConfig, err = p.getTLSConfig(o.ServerCaCert, o.ServerCert, o.ServerKey, o.CipherSuites, o.TLSMinVersion)
+	}
+	if err != nil {
 		return nil, err
 	}
 
@@ -514,10 +523,15 @@ func (p *Proxy) runMTLSFrontendServer(ctx context.Context, o *options.ProxyRunOp
 	return stop, nil
 }
 
-func (p *Proxy) runAgentServer(o *options.ProxyRunOptions, server *server.ProxyServer) error {
+func (p *Proxy) runAgentServer(ctx context.Context, o *options.ProxyRunOptions, server *server.ProxyServer) error {
 	var tlsConfig *tls.Config
 	var err error
-	if tlsConfig, err = p.getTLSConfig(o.ClusterCaCert, o.ClusterCert, o.ClusterKey, o.CipherSuites, o.TLSMinVersion); err != nil {
+	if o.EnableTLSCertificateReload {
+		tlsConfig, err = p.getReloadingTLSConfig(ctx, o, o.ClusterCaCert, o.ClusterCert, o.ClusterKey, metrics.TLSPurposeCluster, nil)
+	} else {
+		tlsConfig, err = p.getTLSConfig(o.ClusterCaCert, o.ClusterCert, o.ClusterKey, o.CipherSuites, o.TLSMinVersion)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -540,7 +554,7 @@ func (p *Proxy) runAgentServer(o *options.ProxyRunOptions, server *server.ProxyS
 		"core", "agentListener",
 		"port", strconv.Itoa(o.AgentPort),
 	)
-	go runpprof.Do(context.Background(), labels, func(context.Context) { grpcServer.Serve(lis) })
+	go runpprof.Do(ctx, labels, func(context.Context) { grpcServer.Serve(lis) })
 	p.agentServer = grpcServer
 
 	return nil

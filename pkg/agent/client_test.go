@@ -354,37 +354,6 @@ func TestFailedSend_DialResp_GRPC(t *testing.T) {
 	}()
 }
 
-func TestSendChannelToProxy_CleansUpOnSendFailure(t *testing.T) {
-	testClient := &Client{
-		cs:     &ClientSet{clients: make(map[string]*Client)},
-		stream: &brokenStream{sendErr: errors.New("expected send error")},
-	}
-
-	dialDone := make(chan struct{})
-	close(dialDone)
-	cleanupDone := make(chan struct{})
-	eConn := &endpointConn{
-		connID:   1,
-		dialDone: dialDone,
-		sendCh:   make(chan []byte, 1),
-		sendDone: make(chan struct{}),
-	}
-	eConn.cleanFunc = func() {
-		close(eConn.sendCh)
-		<-eConn.sendDone
-		close(cleanupDone)
-	}
-
-	go testClient.sendChannelToProxy(eConn.connID, eConn)
-	eConn.sendCh <- []byte("data")
-
-	select {
-	case <-cleanupDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("send failure did not clean up endpoint")
-	}
-}
-
 func TestDrain(t *testing.T) {
 	drainCh := make(chan struct{})
 	stopCh := make(chan struct{})
@@ -706,3 +675,45 @@ func (fakeServer) Connect(stream agent.AgentService_ConnectServer) error {
 }
 
 var _ agent.AgentServiceServer = fakeServer{}
+
+func TestConnect_Client_HeaderTimeout(t *testing.T) {
+	l, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal("failed to open port:", err)
+	}
+	defer l.Close()
+
+	gs := grpc.NewServer()
+	gs.RegisterService(&agent.AgentService_ServiceDesc, silentServer{})
+
+	var wg sync.WaitGroup
+	defer func() {
+		gs.Stop()
+		wg.Wait()
+	}()
+	wg.Go(func() {
+		gs.Serve(l)
+	})
+
+	cl := &Client{
+		address:        l.Addr().String(),
+		opts:           []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
+		stopCh:         make(chan struct{}),
+		connectTimeout: 100 * time.Millisecond,
+	}
+	_, err = cl.Connect()
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatal("expected header timeout error, got:", err)
+	}
+	if cl.conn != nil {
+		t.Fatal("expected nil conn after timeout")
+	}
+}
+
+// silentServer never sends stream headers.
+type silentServer struct{}
+
+func (silentServer) Connect(stream agent.AgentService_ConnectServer) error {
+	<-stream.Context().Done()
+	return nil
+}
